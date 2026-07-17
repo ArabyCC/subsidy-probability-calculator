@@ -13,6 +13,34 @@
     return a || 1;
   }
 
+  function extendedGcd(a, b) {
+    let oldR = a;
+    let r = b;
+    let oldS = 1;
+    let s = 0;
+    while (r !== 0) {
+      const quotient = Math.floor(oldR / r);
+      [oldR, r] = [r, oldR - quotient * r];
+      [oldS, s] = [s, oldS - quotient * s];
+    }
+    return { gcd: Math.abs(oldR), coefficient: oldS };
+  }
+
+  function positiveModulo(value, modulus) {
+    return ((value % modulus) + modulus) % modulus;
+  }
+
+  function modularInverse(value, modulus) {
+    if (modulus === 1) return 0;
+    const result = extendedGcd(positiveModulo(value, modulus), modulus);
+    if (result.gcd !== 1) return null;
+    return positiveModulo(result.coefficient, modulus);
+  }
+
+  function multiplyModulo(left, right, modulus) {
+    return Number((BigInt(left) * BigInt(right)) % BigInt(modulus));
+  }
+
   function clamp(value, min, max) {
     return Math.max(min, Math.min(max, value));
   }
@@ -190,6 +218,132 @@
     throw new Error("当前范围下未找到可用方案");
   }
 
+  function solveWithFixedProbability(amounts, averageCents, fixedIndex, fixedProbability, currentProbabilities) {
+    if (fixedIndex < 0 || fixedIndex >= amounts.length) throw new Error("未找到需要锁定的概率档位");
+    if (fixedProbability <= 0 || fixedProbability >= PROB_TOTAL_UNITS) {
+      throw new Error("单档概率需大于0且小于100");
+    }
+
+    const freeIndices = amounts.map((_, index) => index).filter(index => index !== fixedIndex);
+    if (freeIndices.length === 1) {
+      const probabilities = Array(amounts.length).fill(0);
+      probabilities[fixedIndex] = fixedProbability;
+      probabilities[freeIndices[0]] = PROB_TOTAL_UNITS - fixedProbability;
+      const weighted = probabilities.reduce((sum, value, index) => sum + value * amounts[index], 0);
+      if (weighted === averageCents * PROB_TOTAL_UNITS && probabilities[freeIndices[0]] > 0) {
+        return probabilities;
+      }
+      throw new Error("两档配置的概率由金额和平均单补唯一确定");
+    }
+
+    const normalizedCurrent = currentProbabilities.map(value => value != null && value > 0 ? value : 100000);
+    const scales = [1, 0.8, 0.6, 0.4, 0.25, 0.1, 0.03, 0.01, 0.001, 0];
+
+    function testCandidate(probabilities, lowIndex, highIndex) {
+      const lowAmount = amounts[lowIndex];
+      const highAmount = amounts[highIndex];
+      const denominator = highAmount - lowAmount;
+      const assignedTotal = probabilities.reduce((sum, value) => sum + value, 0);
+      const assignedWeighted = probabilities.reduce((sum, value, index) => sum + value * amounts[index], 0);
+      const remainingTotal = PROB_TOTAL_UNITS - assignedTotal;
+      if (remainingTotal <= 1) return null;
+      const remainingWeighted = averageCents * PROB_TOTAL_UNITS - assignedWeighted;
+      const highNumerator = remainingWeighted - lowAmount * remainingTotal;
+      if (highNumerator % denominator !== 0) return null;
+      const highProbability = highNumerator / denominator;
+      const lowProbability = remainingTotal - highProbability;
+      if (lowProbability <= 0 || highProbability <= 0) return null;
+      const solved = probabilities.slice();
+      solved[lowIndex] = lowProbability;
+      solved[highIndex] = highProbability;
+      return solved;
+    }
+
+    for (let left = 0; left < freeIndices.length; left += 1) {
+      for (let right = left + 1; right < freeIndices.length; right += 1) {
+        let lowIndex = freeIndices[left];
+        let highIndex = freeIndices[right];
+        if (amounts[lowIndex] > amounts[highIndex]) [lowIndex, highIndex] = [highIndex, lowIndex];
+        const denominator = amounts[highIndex] - amounts[lowIndex];
+        if (denominator <= 0) continue;
+        const otherIndices = freeIndices.filter(index => index !== lowIndex && index !== highIndex);
+
+        for (const scale of scales) {
+          const base = Array(amounts.length).fill(0);
+          base[fixedIndex] = fixedProbability;
+          otherIndices.forEach(index => {
+            base[index] = Math.max(1, Math.round(normalizedCurrent[index] * scale));
+          });
+
+          if (otherIndices.length === 0) {
+            const solved = testCandidate(base, lowIndex, highIndex);
+            if (solved) return solved;
+            continue;
+          }
+
+          for (const adjustableIndex of otherIndices) {
+            const probabilities = base.slice();
+            probabilities[adjustableIndex] = 0;
+            const assignedTotal = probabilities.reduce((sum, value) => sum + value, 0);
+            const assignedWeighted = probabilities.reduce((sum, value, index) => sum + value * amounts[index], 0);
+            const lowAmount = amounts[lowIndex];
+            const coefficient = amounts[adjustableIndex] - lowAmount;
+            const congruenceTarget = averageCents * PROB_TOTAL_UNITS - assignedWeighted - lowAmount * (PROB_TOTAL_UNITS - assignedTotal);
+            const divisor = gcd(coefficient, denominator);
+            if (congruenceTarget % divisor !== 0) continue;
+
+            const modulus = denominator / divisor;
+            const inverse = modularInverse(coefficient / divisor, modulus);
+            if (inverse == null) continue;
+            const residue = modulus === 1
+              ? 0
+              : multiplyModulo(
+                positiveModulo(congruenceTarget / divisor, modulus),
+                inverse,
+                modulus
+              );
+            const maximum = PROB_TOTAL_UNITS - assignedTotal - 2;
+            if (maximum < 1) continue;
+            const desired = normalizedCurrent[adjustableIndex];
+            const center = modulus === 1 ? desired : residue + Math.round((desired - residue) / modulus) * modulus;
+            const candidates = [center, center - modulus, center + modulus, residue, residue + modulus];
+
+            for (const candidate of candidates) {
+              if (!Number.isInteger(candidate) || candidate < 1 || candidate > maximum) continue;
+              probabilities[adjustableIndex] = candidate;
+              const solved = testCandidate(probabilities, lowIndex, highIndex);
+              if (solved) return solved;
+            }
+          }
+        }
+      }
+    }
+
+    throw new Error("当前概率无法在保持平均单补的同时完成精确平衡");
+  }
+
+  function rebalanceAfterProbabilityEdit(items, options) {
+    const averageCents = parseAmountCents(options.targetAverage);
+    const fixedIndex = Number(options.fixedIndex);
+    const fixedProbability = parseProbabilityUnits(items[fixedIndex] && items[fixedIndex].probability);
+    const amounts = items.map(item => parseAmountCents(item.amount));
+    const currentProbabilities = items.map(item => parseProbabilityUnits(item.probability));
+    if (averageCents == null || fixedProbability == null || amounts.some(amount => amount == null)) {
+      throw new Error("请输入有效金额和概率");
+    }
+    const probabilities = solveWithFixedProbability(
+      amounts,
+      averageCents,
+      fixedIndex,
+      fixedProbability,
+      currentProbabilities
+    );
+    return items.map((item, index) => ({
+      ...item,
+      probability: formatProbability(probabilities[index])
+    }));
+  }
+
   function generate(options) {
     const count = options.count == null ? DEFAULT_COUNT : Number(options.count);
     if (!Number.isInteger(count) || count < 2 || count > 5) {
@@ -254,6 +408,49 @@
           // Try the next internal distribution profile before adjusting amounts.
         }
       }
+
+      if (items.length >= 3) {
+        const currentProbabilities = items.map(item => parseProbabilityUnits(item.probability));
+        for (let fixedIndex = 0; fixedIndex < items.length; fixedIndex += 1) {
+          const current = currentProbabilities[fixedIndex];
+          const candidates = [
+            current,
+            current == null ? null : Math.round(current * 0.5),
+            current == null ? null : Math.round(current * 0.1),
+            10000,
+            1000,
+            100,
+            10,
+            1
+          ].filter((value, index, source) => value > 0 && value < PROB_TOTAL_UNITS && source.indexOf(value) === index);
+
+          for (const fixedProbability of candidates) {
+            try {
+              const probabilities = solveWithFixedProbability(
+                amounts,
+                averageCents,
+                fixedIndex,
+                fixedProbability,
+                currentProbabilities
+              );
+              return {
+                items: items.map((item, index) => ({
+                  ...item,
+                  probability: formatProbability(probabilities[index])
+                })),
+                preservedAverage: true,
+                adjustedAmounts: false
+              };
+            } catch (error) {
+              // Try another locked probability before declaring fixed amounts unsolvable.
+            }
+          }
+        }
+      }
+    }
+
+    if (config.allowAmountAdjustment === false) {
+      throw new Error("当前金额组合无法在保持平均单补的同时精确平衡概率");
     }
 
     if (items.length === 2 && amounts.every(amount => amount != null) && averageCents != null) {
@@ -334,7 +531,7 @@
     throw new Error("删除后无法形成精确方案，请调整补贴目标");
   }
 
-  function recalculate(items) {
+  function recalculate(items, targetAverage) {
     const parsed = items.map(item => ({
       amount: parseAmountCents(item.amount),
       probability: parseProbabilityUnits(item.probability)
@@ -350,6 +547,10 @@
     }, 0);
     const averageCents = probabilityTotalUnits > 0 ? Math.round(weighted / PROB_TOTAL_UNITS) : 0;
     const weightedAverageExact = probabilityTotalUnits === PROB_TOTAL_UNITS && weighted === averageCents * PROB_TOTAL_UNITS;
+    const targetAverageCents = parseAmountCents(targetAverage);
+    const targetAverageExact = probabilityTotalUnits === PROB_TOTAL_UNITS
+      && targetAverageCents != null
+      && weighted === targetAverageCents * PROB_TOTAL_UNITS;
 
     return {
       minAmount: minCents == null ? "" : formatAmount(minCents),
@@ -359,6 +560,7 @@
       probabilityTotalUnits,
       probabilityTotalValid: probabilityTotalUnits === PROB_TOTAL_UNITS,
       weightedAverageExact,
+      targetAverageExact,
       amountValid: parsed.every(item => item.amount != null),
       probabilityValid: parsed.every(item => item.probability != null),
       hasMinAndMax: minCents != null && maxCents != null
@@ -374,6 +576,7 @@
     sortItemsByAmountAsc,
     generate,
     rebalanceProbabilities,
+    rebalanceAfterProbabilityEdit,
     recalculate
   };
 
